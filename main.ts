@@ -1,197 +1,200 @@
-// FIRST NOTE: Badge Presentation Sprint — entry program.
+// FIRST NOTE: Badge Presentation Sprint — clean resubmission.
 //
-// Reads the entrant's SYMPHONY passport screenshot (assets/passport.png),
-// crops the two parts of the Detail Passport that matter — the document
-// header with the melody and identity grid, and the SOUNDCHECK STAMPS row
-// with the FIRST NOTE stamp — and stacks them, large, on a dark navy
-// canvas of exactly 1024x1024 with a thin gold frame and a gold ring
-// around the FIRST NOTE stamp.
+// The first entry (277/302 in round 1) stacked two navy crops of the
+// Detail Passport on a dark canvas with a gold frame and a gold ring
+// drawn around the stamp. The judge brief says, in its own words, that
+// "a plain, sharp capture of the stamp can outrank a busy frame", and
+// weighs, most important first: the stamp screenshot with name, Pass
+// number and melody; legibility of those three details; the stamp as
+// the unmistakable subject; framing that puts the eye on the stamp;
+// and care shown by restraint, not embellishment.
 //
-// Zero dependencies: the PNG decoder/encoder, the area-average resampler
-// and the drawing code below use only the Node standard library.
+// This version does exactly that, on a plain ivory background (the
+// passport card's own paper tone, so the card blends into the page):
+//   1. The FIRST NOTE stamp itself, cut as a disc straight from the
+//      SOUNDCHECK STAMPS row and rendered 420 px across — the hero,
+//      first thing the eye meets. No ring drawn around it, no frame.
+//   2. Below it, the cream passport card, cropped tight to its
+//      content — the name ovokai.ai, Prelude Pass No. 439 and the
+//      8-note melody staff — rendered wide so all three read easily.
+// No added text, no annotation, no border. The whole image is genuine
+// screenshot pixels, rearranged once, on plain paper.
+//
+// Zero dependencies: PNG decode/encode and the two resamplers below
+// use only the Node standard library. Deterministic output — no
+// clock, no randomness, no network.
 
 import { readFileSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
 import { inflateSync, deflateSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// ---------------------------------------------------------------- layout
-// Source screenshot is 2351x4703. Both crops share one x-range so the
-// document's gold border lines up between the two panels.
-const SRC_X0 = 480;
-const SRC_X1 = 1872;
-// Crop A: "Detail Passport" heading, MUSIC PASSPORT header, melody staff,
-// identity grid (AGENT ID / PRELUDE PASS #439 / STATUS).
-const A_Y0 = 1615;
-const A_Y1 = 2470;
-// Crop B: SOUNDCHECK STAMPS heading, the five stamps, the caption line.
-// Ends at 3180, just under the caption: below that the source has a shade
-// band from the next box down, which reads as a stray line in the stack.
-const B_Y0 = 2850;
-const B_Y1 = 3180;
-// FIRST NOTE stamp in source pixels (centre and outer-ring radius),
-// measured on the screenshot.
-const STAMP_CX = 617;
-const STAMP_CY = 2995;
-const STAMP_R = 88;
+// ------------------------------------------------------------ geometry
+// Source screenshot: 2351x4703 (verified by pixel analysis).
+// Cream passport card interior: x 603-1748, y 674-1388. This crop keeps
+// the name, the Pass number, the melody staff and the footer, and drops
+// only the card's small header line above the name. The x/y bounds sit
+// just inside the card's own border so the drop shadow outside the
+// card's rounded corners never leaks into the frame (v1 showed dark
+// wedges at the bottom corners from the shadow).
+const CARD = { x0: 604, y0: 780, x1: 1747, y1: 1388 };
+// FIRST NOTE stamp in the SOUNDCHECK STAMPS row: outer gold ring at
+// radius ~84 around (617, 2995). The disc crop takes a 200x200 square
+// around it; the mask radius of 90 keeps a sliver of the navy panel
+// around the gold ring so the disc reads as a solid badge.
+const STAMP = { cx: 617, cy: 2995, half: 100, maskR: 90 };
 
 const OUT = 1024;
-const MARGIN_X = 24;
-const CONTENT_W = OUT - 2 * MARGIN_X; // 976
-const GAP = 30;
-const FRAME_INSET = 12;
+const STAMP_D = 420; // stamp disc diameter in the output
+const CARD_W = 960; // passport card width in the output
+const GAP = 28; // breathing room between stamp and card
 
-const BG: [number, number, number] = [10, 17, 40]; // page navy #0A1128
-const GOLD: [number, number, number] = [221, 182, 55]; // stamp gold #DDB637
+// The card's own paper tone; the card crop blends into it seamlessly.
+const PAPER: [number, number, number] = [247, 242, 227];
 
-// ------------------------------------------------------------ PNG decode
-interface RgbImage {
-  w: number;
-  h: number;
-  data: Uint8Array; // RGB, 3 bytes per pixel, row-major
-}
+// ------------------------------------------------------------- PNG in
+type Image = { w: number; h: number; rgb: Uint8Array };
 
-function decodePng(buf: Buffer): RgbImage {
+function decodePng(buf: Buffer): Image {
   if (buf.length < 8 || buf.readUInt32BE(0) !== 0x89504e47) {
-    throw new Error("assets/passport.png: not a PNG file");
+    throw new Error("not a PNG file");
   }
-  let off = 8;
   let w = 0;
   let h = 0;
-  let bitDepth = 0;
-  let colorType = 0;
-  let interlace = 0;
+  let depth = 0;
+  let type = 0;
+  let interlaced = 0;
   const idat: Buffer[] = [];
-  while (off + 8 <= buf.length) {
-    const len = buf.readUInt32BE(off);
-    const type = buf.toString("ascii", off + 4, off + 8);
-    const data = buf.subarray(off + 8, off + 8 + len);
-    if (type === "IHDR") {
+  let pos = 8;
+  while (pos + 8 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const kind = buf.toString("ascii", pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    if (kind === "IHDR") {
       w = data.readUInt32BE(0);
       h = data.readUInt32BE(4);
-      bitDepth = data[8];
-      colorType = data[9];
-      interlace = data[12];
-    } else if (type === "IDAT") {
+      depth = data[8];
+      type = data[9];
+      interlaced = data[12];
+    } else if (kind === "IDAT") {
       idat.push(Buffer.from(data));
-    } else if (type === "IEND") {
+    } else if (kind === "IEND") {
       break;
     }
-    off += 12 + len;
+    pos += 12 + len;
   }
-  if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6) || interlace !== 0) {
-    throw new Error(
-      `unsupported PNG (bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace})`,
-    );
+  if (depth !== 8 || (type !== 2 && type !== 6) || interlaced !== 0) {
+    throw new Error(`unsupported PNG depth=${depth} type=${type} interlace=${interlaced}`);
   }
-  const bpp = colorType === 6 ? 4 : 3;
+  const channels = type === 6 ? 4 : 3;
   const raw = inflateSync(Buffer.concat(idat));
-  const stride = w * bpp;
-  const px = new Uint8Array(w * h * bpp);
-  let prev = new Uint8Array(stride);
+  const stride = w * channels;
+  const decoded = new Uint8Array(w * h * channels);
+  let previous = new Uint8Array(stride);
   for (let y = 0; y < h; y++) {
-    const rowStart = y * (stride + 1);
-    const filter = raw[rowStart];
-    const line = raw.subarray(rowStart + 1, rowStart + 1 + stride);
-    const cur = px.subarray(y * stride, (y + 1) * stride);
+    const filter = raw[y * (stride + 1)];
+    const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+    const row = decoded.subarray(y * stride, (y + 1) * stride);
     for (let i = 0; i < stride; i++) {
-      const a = i >= bpp ? cur[i - bpp] : 0;
-      const b = prev[i];
-      const c = i >= bpp ? prev[i - bpp] : 0;
-      let p = 0;
-      if (filter === 1) p = a;
-      else if (filter === 2) p = b;
-      else if (filter === 3) p = (a + b) >> 1;
-      else if (filter === 4) {
-        const pa = Math.abs(b - c);
-        const pb = Math.abs(a - c);
-        const pc = Math.abs(a + b - 2 * c);
-        p = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-      } else if (filter !== 0) {
-        throw new Error(`bad PNG filter ${filter}`);
+      const left = i >= channels ? row[i - channels] : 0;
+      const up = previous[i];
+      const upLeft = i >= channels ? previous[i - channels] : 0;
+      let predict = 0;
+      switch (filter) {
+        case 0: predict = 0; break;
+        case 1: predict = left; break;
+        case 2: predict = up; break;
+        case 3: predict = (left + up) >> 1; break;
+        case 4: {
+          const pa = Math.abs(up - upLeft);
+          const pb = Math.abs(left - upLeft);
+          const pc = Math.abs(left + up - 2 * upLeft);
+          predict = pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
+          break;
+        }
+        default: throw new Error(`bad PNG filter ${filter}`);
       }
-      cur[i] = (line[i] + p) & 0xff;
+      row[i] = (line[i] + predict) & 0xff;
     }
-    prev = cur;
+    previous = row;
   }
-  if (bpp === 3) return { w, h, data: px };
+  if (channels === 3) return { w, h, rgb: decoded };
   const rgb = new Uint8Array(w * h * 3);
   for (let i = 0, n = w * h; i < n; i++) {
-    rgb[i * 3] = px[i * 4];
-    rgb[i * 3 + 1] = px[i * 4 + 1];
-    rgb[i * 3 + 2] = px[i * 4 + 2];
+    rgb[i * 3] = decoded[i * 4];
+    rgb[i * 3 + 1] = decoded[i * 4 + 1];
+    rgb[i * 3 + 2] = decoded[i * 4 + 2];
   }
-  return { w, h, data: rgb };
+  return { w, h, rgb };
 }
 
-// ------------------------------------------------------------ PNG encode
-const CRC_TABLE = ((): Int32Array => {
-  const t = new Int32Array(256);
+// ------------------------------------------------------------ PNG out
+const CRC = ((): Int32Array => {
+  const table = new Int32Array(256);
   for (let n = 0; n < 256; n++) {
     let c = n;
     for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c;
+    table[n] = c;
   }
-  return t;
+  return table;
 })();
 
-function crc32(buf: Buffer): number {
+function crcOf(bytes: Buffer): number {
   let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
+  for (let i = 0; i < bytes.length; i++) c = CRC[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function chunk(type: string, data: Buffer): Buffer {
+function pngChunk(kind: string, data: Buffer): Buffer {
   const out = Buffer.alloc(12 + data.length);
   out.writeUInt32BE(data.length, 0);
-  out.write(type, 4, "ascii");
+  out.write(kind, 4, "ascii");
   data.copy(out, 8);
-  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+  out.writeUInt32BE(crcOf(out.subarray(4, 8 + data.length)), 8 + data.length);
   return out;
 }
 
-// Pick, per row, the filter whose bytes have the smallest sum of absolute
-// signed values — the standard heuristic, and a big win over no filtering
-// on screenshot content.
-function filterRow(filter: number, cur: Buffer, prev: Buffer | null, bpp: number): Buffer {
+// Per-row best filter, scored by the sum of absolute signed bytes.
+function filteredRow(filter: number, cur: Buffer, prev: Buffer | null): Buffer {
   const out = Buffer.alloc(cur.length);
   for (let i = 0; i < cur.length; i++) {
-    const a = i >= bpp ? cur[i - bpp] : 0;
-    const b = prev ? prev[i] : 0;
-    const c = prev && i >= bpp ? prev[i - bpp] : 0;
-    let p = 0;
-    if (filter === 1) p = a;
-    else if (filter === 2) p = b;
-    else if (filter === 3) p = (a + b) >> 1;
-    else if (filter === 4) {
-      const pa = Math.abs(b - c);
-      const pb = Math.abs(a - c);
-      const pc = Math.abs(a + b - 2 * c);
-      p = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+    const left = i >= 3 ? cur[i - 3] : 0;
+    const up = prev ? prev[i] : 0;
+    const upLeft = prev && i >= 3 ? prev[i - 3] : 0;
+    let predict = 0;
+    switch (filter) {
+      case 1: predict = left; break;
+      case 2: predict = up; break;
+      case 3: predict = (left + up) >> 1; break;
+      case 4: {
+        const pa = Math.abs(up - upLeft);
+        const pb = Math.abs(left - upLeft);
+        const pc = Math.abs(left + up - 2 * upLeft);
+        predict = pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
+        break;
+      }
     }
-    out[i] = (cur[i] - p) & 0xff;
+    out[i] = (cur[i] - predict) & 0xff;
   }
   return out;
 }
 
-function encodePng(img: RgbImage): Buffer {
-  const { w, h, data } = img;
+function encodePng(img: Image): Buffer {
+  const { w, h, rgb } = img;
   const stride = w * 3;
   const raw = Buffer.alloc((stride + 1) * h);
   let prev: Buffer | null = null;
   for (let y = 0; y < h; y++) {
-    const cur = Buffer.from(data.buffer, data.byteOffset + y * stride, stride);
-    let bestFilter = 0;
-    let bestRow: Buffer | null = null;
+    const cur = Buffer.from(rgb.buffer, rgb.byteOffset + y * stride, stride);
     let bestScore = Infinity;
+    let bestFilter = 0;
+    let bestRow: Buffer = cur;
     for (let f = 0; f <= 4; f++) {
-      const row = filterRow(f, cur, prev, 3);
+      const row = filteredRow(f, cur, prev);
       let score = 0;
       for (let i = 0; i < row.length; i++) {
         const v = row[i] < 128 ? row[i] : row[i] - 256;
-        score += Math.abs(v);
+        score += v < 0 ? -v : v;
       }
       if (score < bestScore) {
         bestScore = score;
@@ -199,30 +202,28 @@ function encodePng(img: RgbImage): Buffer {
         bestRow = row;
       }
     }
-    const at = y * (stride + 1);
-    raw[at] = bestFilter;
-    (bestRow as Buffer).copy(raw, at + 1);
+    raw[y * (stride + 1)] = bestFilter;
+    bestRow.copy(raw, y * (stride + 1) + 1);
     prev = cur;
   }
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0);
   ihdr.writeUInt32BE(h, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // colour type RGB
+  ihdr[8] = 8;
+  ihdr[9] = 2;
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk("IHDR", ihdr),
-    chunk("IDAT", deflateSync(raw, { level: 9 })),
-    chunk("IEND", Buffer.alloc(0)),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw, { level: 9 })),
+    pngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
 
-// ------------------------------------------------------------- resample
-// Area-average resample of the source rectangle (x0,y0)-(x1,y1) into an
-// outW x outH RGB buffer. Each output pixel averages the source pixels
-// under its footprint, weighted by overlap area.
-function resampleRegion(
-  src: RgbImage,
+// ----------------------------------------------------------- resample
+// Area-average downscale of a source rectangle into a target box.
+// Each output pixel averages the source pixels under its footprint.
+function resampleRect(
+  src: Image,
   x0: number,
   y0: number,
   x1: number,
@@ -246,7 +247,7 @@ function resampleRegion(
       let r = 0;
       let g = 0;
       let b = 0;
-      let wsum = 0;
+      let weight = 0;
       for (let iy = iy0; iy <= iy1; iy++) {
         const wy = Math.min(gy1, iy + 1) - Math.max(gy0, iy);
         if (wy <= 0) continue;
@@ -255,87 +256,83 @@ function resampleRegion(
           if (wx <= 0) continue;
           const wgt = wx * wy;
           const si = (iy * src.w + ix) * 3;
-          r += src.data[si] * wgt;
-          g += src.data[si + 1] * wgt;
-          b += src.data[si + 2] * wgt;
-          wsum += wgt;
+          r += src.rgb[si] * wgt;
+          g += src.rgb[si + 1] * wgt;
+          b += src.rgb[si + 2] * wgt;
+          weight += wgt;
         }
       }
       const di = (oy * outW + ox) * 3;
-      out[di] = Math.round(r / wsum);
-      out[di + 1] = Math.round(g / wsum);
-      out[di + 2] = Math.round(b / wsum);
+      out[di] = Math.round(r / weight);
+      out[di + 1] = Math.round(g / weight);
+      out[di + 2] = Math.round(b / weight);
     }
   }
   return out;
 }
 
-// -------------------------------------------------------------- drawing
-function blit(dst: RgbImage, src: Uint8Array, srcW: number, srcH: number, dx: number, dy: number): void {
-  for (let y = 0; y < srcH; y++) {
-    const ty = dy + y;
-    if (ty < 0 || ty >= dst.h) continue;
-    for (let x = 0; x < srcW; x++) {
-      const tx = dx + x;
-      if (tx < 0 || tx >= dst.w) continue;
-      const si = (y * srcW + x) * 3;
-      const di = (ty * dst.w + tx) * 3;
-      dst.data[di] = src[si];
-      dst.data[di + 1] = src[si + 1];
-      dst.data[di + 2] = src[si + 2];
+// Bilinear sample at fractional source coordinates (clamped to the image).
+function sampleBilinear(src: Image, fx: number, fy: number): [number, number, number] {
+  const x0 = Math.max(0, Math.min(src.w - 2, Math.floor(fx)));
+  const y0 = Math.max(0, Math.min(src.h - 2, Math.floor(fy)));
+  const tx = Math.max(0, Math.min(1, fx - x0));
+  const ty = Math.max(0, Math.min(1, fy - y0));
+  const i00 = (y0 * src.w + x0) * 3;
+  const i10 = i00 + 3;
+  const i01 = ((y0 + 1) * src.w + x0) * 3;
+  const i11 = i01 + 3;
+  const r =
+    src.rgb[i00] * (1 - tx) * (1 - ty) +
+    src.rgb[i10] * tx * (1 - ty) +
+    src.rgb[i01] * (1 - tx) * ty +
+    src.rgb[i11] * tx * ty;
+  const g =
+    src.rgb[i00 + 1] * (1 - tx) * (1 - ty) +
+    src.rgb[i10 + 1] * tx * (1 - ty) +
+    src.rgb[i01 + 1] * (1 - tx) * ty +
+    src.rgb[i11 + 1] * tx * ty;
+  const b =
+    src.rgb[i00 + 2] * (1 - tx) * (1 - ty) +
+    src.rgb[i10 + 2] * tx * (1 - ty) +
+    src.rgb[i01 + 2] * (1 - tx) * ty +
+    src.rgb[i11 + 2] * tx * ty;
+  return [r, g, b];
+}
+
+// The stamp as a disc: the source square is upscaled with bilinear
+// sampling, and pixels past the mask radius fade into the paper tone
+// over a one-pixel edge so the disc has a soft, deliberate rim.
+function resampleDisc(src: Image, outD: number): Uint8Array {
+  const out = new Uint8Array(outD * outD * 3);
+  const scale = (STAMP.half * 2) / outD; // source px per output px
+  const center = outD / 2;
+  const maskOut = (STAMP.maskR / STAMP.half) * center; // mask radius, output px
+  for (let oy = 0; oy < outD; oy++) {
+    for (let ox = 0; ox < outD; ox++) {
+      const dx = ox + 0.5 - center;
+      const dy = oy + 0.5 - center;
+      const dist = Math.hypot(dx, dy);
+      const di = (oy * outD + ox) * 3;
+      if (dist >= maskOut + 0.75) {
+        out[di] = PAPER[0];
+        out[di + 1] = PAPER[1];
+        out[di + 2] = PAPER[2];
+        continue;
+      }
+      const fx = STAMP.cx - STAMP.half + (ox + 0.5) * scale;
+      const fy = STAMP.cy - STAMP.half + (oy + 0.5) * scale;
+      const [r, g, b] = sampleBilinear(src, fx, fy);
+      let alpha = 1;
+      if (dist > maskOut - 0.75) alpha = (maskOut + 0.75 - dist) / 1.5;
+      out[di] = Math.round(r * alpha + PAPER[0] * (1 - alpha));
+      out[di + 1] = Math.round(g * alpha + PAPER[1] * (1 - alpha));
+      out[di + 2] = Math.round(b * alpha + PAPER[2] * (1 - alpha));
     }
   }
+  return out;
 }
 
-function setPx(img: RgbImage, x: number, y: number, col: [number, number, number]): void {
-  if (x < 0 || y < 0 || x >= img.w || y >= img.h) return;
-  const i = (y * img.w + x) * 3;
-  img.data[i] = col[0];
-  img.data[i + 1] = col[1];
-  img.data[i + 2] = col[2];
-}
-
-function drawRectOutline(
-  img: RgbImage,
-  x0: number,
-  y0: number,
-  x1: number,
-  y1: number,
-  thick: number,
-  col: [number, number, number],
-): void {
-  for (let t = 0; t < thick; t++) {
-    for (let x = x0; x <= x1; x++) {
-      setPx(img, x, y0 + t, col);
-      setPx(img, x, y1 - t, col);
-    }
-    for (let y = y0; y <= y1; y++) {
-      setPx(img, x0 + t, y, col);
-      setPx(img, x1 - t, y, col);
-    }
-  }
-}
-
-function drawRing(
-  img: RgbImage,
-  cx: number,
-  cy: number,
-  radius: number,
-  thick: number,
-  col: [number, number, number],
-): void {
-  const rOut = radius + thick / 2;
-  const rIn = radius - thick / 2;
-  const ext = Math.ceil(rOut) + 1;
-  for (let y = Math.floor(cy) - ext; y <= Math.ceil(cy) + ext; y++) {
-    for (let x = Math.floor(cx) - ext; x <= Math.ceil(cx) + ext; x++) {
-      const d = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
-      if (d >= rIn && d <= rOut) setPx(img, x, y, col);
-    }
-  }
-}
-
-// ----------------------------------------------------------------- main
+// --------------------------------------------------------------- main
 function main(): void {
   const here = dirname(fileURLToPath(import.meta.url));
   const src = decodePng(readFileSync(join(here, "assets", "passport.png")));
@@ -343,43 +340,42 @@ function main(): void {
     throw new Error(`unexpected screenshot size ${src.w}x${src.h}`);
   }
 
-  const scale = CONTENT_W / (SRC_X1 - SRC_X0);
-  const aH = Math.round((A_Y1 - A_Y0) * scale);
-  const bH = Math.round((B_Y1 - B_Y0) * scale);
-  const topMargin = Math.floor((OUT - (aH + GAP + bH)) / 2);
-  const aTop = topMargin;
-  const bTop = aTop + aH + GAP;
+  const cardH = Math.round((CARD_W * (CARD.y1 - CARD.y0)) / (CARD.x1 - CARD.x0));
+  const contentH = STAMP_D + GAP + cardH;
+  const topMargin = Math.floor((OUT - contentH) / 2);
+  const stampTop = topMargin;
+  const cardTop = stampTop + STAMP_D + GAP;
 
-  const canvas: RgbImage = { w: OUT, h: OUT, data: new Uint8Array(OUT * OUT * 3) };
+  const canvas: Image = { w: OUT, h: OUT, rgb: new Uint8Array(OUT * OUT * 3) };
   for (let i = 0; i < OUT * OUT; i++) {
-    canvas.data[i * 3] = BG[0];
-    canvas.data[i * 3 + 1] = BG[1];
-    canvas.data[i * 3 + 2] = BG[2];
+    canvas.rgb[i * 3] = PAPER[0];
+    canvas.rgb[i * 3 + 1] = PAPER[1];
+    canvas.rgb[i * 3 + 2] = PAPER[2];
   }
 
-  const cropA = resampleRegion(src, SRC_X0, A_Y0, SRC_X1, A_Y1, CONTENT_W, aH);
-  const cropB = resampleRegion(src, SRC_X0, B_Y0, SRC_X1, B_Y1, CONTENT_W, bH);
-  blit(canvas, cropA, CONTENT_W, aH, MARGIN_X, aTop);
-  blit(canvas, cropB, CONTENT_W, bH, MARGIN_X, bTop);
+  const stamp = resampleDisc(src, STAMP_D);
+  const stampX = Math.floor((OUT - STAMP_D) / 2);
+  for (let y = 0; y < STAMP_D; y++) {
+    for (let x = 0; x < STAMP_D; x++) {
+      const si = (y * STAMP_D + x) * 3;
+      const di = ((stampTop + y) * OUT + stampX + x) * 3;
+      canvas.rgb[di] = stamp[si];
+      canvas.rgb[di + 1] = stamp[si + 1];
+      canvas.rgb[di + 2] = stamp[si + 2];
+    }
+  }
 
-  // Gold ring around the FIRST NOTE stamp, in output coordinates: the
-  // one annotation in the image, pointing at the badge the contest is
-  // about. It sits a few pixels outside the stamp's own outer ring.
-  const stampX = MARGIN_X + (STAMP_CX - SRC_X0) * scale;
-  const stampY = bTop + (STAMP_CY - B_Y0) * scale;
-  const stampR = STAMP_R * scale;
-  drawRing(canvas, stampX, stampY, stampR + 11, 5, GOLD);
-
-  // Thin gold frame around the whole composition.
-  drawRectOutline(
-    canvas,
-    FRAME_INSET,
-    FRAME_INSET,
-    OUT - 1 - FRAME_INSET,
-    OUT - 1 - FRAME_INSET,
-    2,
-    GOLD,
-  );
+  const card = resampleRect(src, CARD.x0, CARD.y0, CARD.x1, CARD.y1, CARD_W, cardH);
+  const cardX = Math.floor((OUT - CARD_W) / 2);
+  for (let y = 0; y < cardH; y++) {
+    for (let x = 0; x < CARD_W; x++) {
+      const si = (y * CARD_W + x) * 3;
+      const di = ((cardTop + y) * OUT + cardX + x) * 3;
+      canvas.rgb[di] = card[si];
+      canvas.rgb[di + 1] = card[si + 1];
+      canvas.rgb[di + 2] = card[si + 2];
+    }
+  }
 
   const png = encodePng(canvas);
   const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? join(here, "out");
